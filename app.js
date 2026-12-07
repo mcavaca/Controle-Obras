@@ -5,7 +5,7 @@
      sem internet, tudo é lançado normalmente e enviado depois.
    ========================================================================= */
 'use strict';
-const VERSAO_APP = '1.4.0 · edição tablet';
+const VERSAO_APP = '1.5.0 · celular e tablet';
 const FORMA_PEND = 'A pagar';   // forma de pagamento que deixa o item pendente até a baixa
 
 /* =====================================================================
@@ -395,6 +395,7 @@ function construirWorkbook(obra, L, agrupamento, periodos, eq){
   const abas = [['Início',inicio],['Resultado',resultado],['Recebido do cliente',cli.ws],['Valor enviado',env.ws],['Mão de Obra',mo.ws],['Material',mat.ws],
    ['Custos dia a dia',dia.ws],['Salário',sal.ws]];
   if (eq && eq.func.length) abas.push(['Equipe', abaEquipe(info, eq, L)]);
+  if (eq && eq.rdos && eq.rdos.length) abas.push(['Diário de Obra', abaRdo(info, eq.rdos)]);
   abas.push(['A pagar',pag.ws],['Reembolso',reemb]);
   abas.forEach(([n,ws])=>XLSX.utils.book_append_sheet(wb, ws, n));
   return wb;
@@ -478,7 +479,7 @@ async function api(acao, dados, semToken){
 
 function reconstruir(){
   S = BASE ? clone(BASE) : {usuario:SESSAO.usuario, cfg:{formas:['PIX'],unidades:['vb'],subcats:['Outros'],etapas:[]}, obras:[], lanc:[], periodos:[], nomes:{}};
-  S.func = S.func || []; S.presencas = S.presencas || [];
+  S.func = S.func || []; S.presencas = S.presencas || []; S.rdos = S.rdos || [];
   S.usuario = SESSAO.usuario;
   for (const op of FILA) aplicarLocal(op);
 }
@@ -539,6 +540,20 @@ function aplicarLocal(op){
         dias.forEach(p=>{ p.lancId = it.lancId; p._pend = true; });
       }
       break; }
+    case 'rdo.salvar': {
+      const campos = {data:d.data, horaIni:d.horaIni||'', horaFim:d.horaFim||'', climaManha:d.climaManha||'', climaTarde:d.climaTarde||'', condicao:d.condicao||'',
+        efetivo:clone(d.efetivo||{equipe:[],terceiros:[]}), atividades:clone(d.atividades||[]), equipamentos:clone(d.equipamentos||[]),
+        ocorrencias:d.ocorrencias||'', visitas:d.visitas||'', materiais:d.materiais||'', obs:d.obs||'', _pend:true};
+      const r = achar(S.rdos, d.id);
+      if (r){ if (r.status==='finalizado') break; Object.assign(r, campos); const leg = d.legendas||{}; (r.fotos||[]).forEach(f=>{ if (f.fotoId in leg) f.legenda = leg[f.fotoId]; }); }
+      else if (!S.rdos.some(x=>x.obraId===d.obraId && x.data===d.data))
+        S.rdos.push({id:d.id, obraId:d.obraId, ...campos, fotos:[], status:'rascunho', criadoPor:S.usuario.id, criadoEm:new Date(op.criadoEm).toISOString(), finalizadoPor:'', finalizadoEm:'', ciente:null});
+      break; }
+    case 'rdo.finalizar': { const r = achar(S.rdos, d.id); if (r && r.status!=='finalizado') Object.assign(r, {status:'finalizado', finalizadoPor:S.usuario.id, finalizadoEm:new Date(op.criadoEm).toISOString(), _pend:true}); break; }
+    case 'rdo.reabrir': { const r = achar(S.rdos, d.id); if (r) Object.assign(r, {status:'rascunho', finalizadoPor:'', finalizadoEm:'', ciente:null, _pend:true}); break; }
+    case 'rdo.ciente': { const r = achar(S.rdos, d.id); if (r && r.status==='finalizado') Object.assign(r, {ciente:{por:S.usuario.id, nome:S.usuario.nome, em:new Date(op.criadoEm).toISOString(), comentario:d.comentario||''}, _pend:true}); break; }
+    case 'rdo.foto': { const r = achar(S.rdos, d.rdoId); if (r && r.status!=='finalizado' && !(r.fotos||[]).some(f=>f.fotoId===d.fotoId)){ r.fotos = r.fotos||[]; r.fotos.push({fotoId:d.fotoId, fileId:'', legenda:d.legenda||'', _pend:op.opId}); r._pend = true; } break; }
+    case 'rdo.fotoRemover': { const r = achar(S.rdos, d.rdoId); if (r){ r.fotos = (r.fotos||[]).filter(f=>f.fotoId!==d.fotoId); r._pend = true; } break; }
     default: break;
   }
 }
@@ -577,7 +592,7 @@ async function sincronizar(manual){
     }
     FILA = FILA.filter(op=>!resp.has(op.opId));
     await kv.set('fila', FILA);
-    BASE = {api:r.api||1, usuario:r.usuario, cfg:r.cfg, obras:r.obras, lanc:r.lanc, periodos:r.periodos, func:r.func||[], presencas:r.presencas||[], nomes:r.nomes||{}};
+    BASE = {api:r.api||1, usuario:r.usuario, cfg:r.cfg, obras:r.obras, lanc:r.lanc, periodos:r.periodos, func:r.func||[], presencas:r.presencas||[], rdos:r.rdos||[], nomes:r.nomes||{}};
     SESSAO.usuario = r.usuario; await kv.set('sessao', SESSAO);
     await kv.set('cache', BASE);
     ultimoErroSync = ''; ultimoSyncOk = Date.now();
@@ -598,7 +613,9 @@ function resumoOp(op){
   const d = op.dados||{};
   const nomes = {'obra.salvar':'Obra', 'obra.arquivar':'Arquivar obra', 'lanc.salvar':'Lançamento', 'lanc.cancelar':'Cancelamento', 'lanc.pagar':'Pagamento',
     'periodo.salvar':'Período', 'periodo.excluir':'Excluir período', 'comprovante.enviar':'Comprovante', 'relatorio.salvar':'Relatório no Drive',
-    'func.salvar':'Funcionário', 'presenca.salvar':'Chamada de '+fmtData(d.data), 'folha.gerar':'Pagamento de diárias'};
+    'func.salvar':'Funcionário', 'presenca.salvar':'Chamada de '+fmtData(d.data), 'folha.gerar':'Pagamento de diárias',
+    'rdo.salvar':'Diário de obra de '+fmtData(d.data), 'rdo.finalizar':'Finalizar diário', 'rdo.reabrir':'Reabrir diário', 'rdo.ciente':'Ciente do diário',
+    'rdo.foto':'Foto do diário', 'rdo.fotoRemover':'Remover foto do diário'};
   const l = S && S.lanc.find(x=>x.id===(d.id||d.lancId));
   const desc = d.descricao || d.nome || (l && l.descricao) || '';
   const val = d.qtd && d.vu ? ' — ' + fmtBRL(d.qtd*d.vu) : '';
@@ -648,16 +665,18 @@ const podePagar = l => ehPendente(l) && !(ehProp() && l.categoria==='dia');
 const podeEditar = l => !l.cancelado && (ehAdmin() || l.criadoPor===S.usuario.id);
 
 /* ---------- tema ---------- */
+const nomeTema = () => ({claro:'Claro', escuro:'Escuro', auto:'Automático'})[PREFS.tema||'claro'];
 function aplicarTema(){
-  const t = PREFS.tema||'escuro', r = document.documentElement;
+  if (PREFS.temaV !== 5){ PREFS.tema = 'claro'; PREFS.temaV = 5; salvarPrefs(); }   // v1.5: nova paleta começa no claro
+  const t = PREFS.tema||'claro', r = document.documentElement;
   r.dataset.theme = t==='claro' ? 'light' : t==='auto' ? 'auto' : 'dark';
-  const mt = document.querySelector('meta[name=theme-color]'); if (mt) mt.content = getComputedStyle(r).getPropertyValue('--bg').trim() || '#0b0d22';
+  const mt = document.querySelector('meta[name=theme-color]'); if (mt) mt.content = getComputedStyle(r).getPropertyValue('--hdr').trim() || '#1F3F63';
   document.querySelectorAll('.btnTema').forEach(b=>b.textContent = t==='claro' ? '☀️ Claro' : t==='escuro' ? '🌙 Escuro' : '🖥️ Auto');
   document.querySelectorAll('.btnTema').forEach(b=>b.title='Tema: toque para alternar entre claro, escuro e automático');
 }
 function alternarTema(){
   const ord = ['claro','escuro','auto'];
-  PREFS.tema = ord[(ord.indexOf(PREFS.tema||'escuro')+1)%3]; salvarPrefs(); aplicarTema();
+  PREFS.tema = ord[(ord.indexOf(PREFS.tema||'claro')+1)%3]; salvarPrefs(); aplicarTema();
   if (S && obraAtualId()) renderResumo();
 }
 
@@ -687,8 +706,9 @@ function rotear(soAtualizar){
     mostrarView('obra');
     if (!soAtualizar || obraAnterior!==id){
       listaCat='todas'; ['r-ini','r-fim','l-ini','l-fim','l-txt','l-sit','l-etapa'].forEach(x=>$(x).value=''); $('histBody').innerHTML='';
-      chamada = {data:hojeIso(), marcas:{}}; folhaSel = {}; funcEditando = null; ['fo-ini','fo-fim','fo-data','mp-mes'].forEach(x=>$(x).value='');
-      renderListas(); limparForm(false); abrirTab('lancar'); window.scrollTo(0,0); preencherDadosObra(); limparFunc();
+      chamada = {data:hojeIso(), marcas:{}}; folhaSel = {}; funcEditando = null; ['fo-ini','fo-fim','fo-data','mp-mes','rdo-mes'].forEach(x=>$(x).value='');
+      rdoData = ''; rdoEd = null; rdoSujo = false;
+      renderListas(); limparForm(false); abrirTab('painel'); window.scrollTo(0,0); preencherDadosObra(); limparFunc();
     }
     obraAnterior = id; viewAnterior = 'obra';
     document.title = `${obraAtual().nome} — Controle de Obras`;
@@ -832,7 +852,8 @@ function renderObra(){
   const o = obraAtual(); if (!o) return;
   $('obraTitulo').textContent = o.nome;
   $('obraSub').textContent = [o.cidade, o.prop && 'Prop.: '+o.prop, `${S.usuario.nome} (${PERFIL_NOME[perfil()]})`].filter(Boolean).join(' · ');
-  renderListas(); renderMini(); renderResumo(); renderLista(); renderDadosObra(); renderEquipe();
+  renderListas(); renderMini(); renderResumo(); renderLista(); renderDadosObra(); renderEquipe(); renderPainel();
+  if ($('tab-rdo').classList.contains('on')) renderRdo();
 }
 function renderListas(){
   const catAtual = $('f-cat').value || (ehProp() ? 'enviado' : 'dia');
@@ -1041,7 +1062,7 @@ function renderMini(){
   const al = an.alertas.find(x=>x.nivel==='crit') || an.alertas.find(x=>x.nivel==='aviso');
   $('miniKpis').innerHTML = tileLucro(t, 'span2') +
     kpiHTML('Pago pelo cliente', t.cliente, CATS.cliente.cor, `${t.qCliente} recebimento(s)`) +
-    kpiHTML('Custo total da obra', t.custoTotal, '#6366f1', `${L.length} lançamento(s)${pend?` · ${pend} a enviar`:''}`) +
+    kpiHTML('Custo total da obra', t.custoTotal, '#2F5D8C', `${L.length} lançamento(s)${pend?` · ${pend} a enviar`:''}`) +
     kpiHTML('Valor a pagar pendente', t.pend, CATS.apagar.cor, t.qPend ? `${t.qPend} item(ns) · próximo ${fmtData(t.proxVenc)}` : 'nada pendente') +
     kpiHTML('Reembolso', Math.abs(t.reembolso), '#94a3b8', interpretaReemb(t.reembolso)) +
     (al ? `<button class="alerta alerta-${al.nivel} span2" type="button" data-irtab="resumo">${al.nivel==='crit'?'⚠':'!'} ${esc(al.texto)} <u>Ver resumo</u></button>` : '');
@@ -1066,7 +1087,7 @@ function renderResumo(){
   // painel de resultado
   $('painelRes').innerHTML =
     kpiHTML('Valor pago pelo cliente', t.cliente, CATS.cliente.cor, an.contrato>0 && !filtrado ? `${pct(an.pctRecebido)} do contrato de ${fmtBRL(an.contrato)}` : `${t.qCliente} recebimento(s)`) +
-    kpiHTML('Custo total da obra', t.custoTotal, '#6366f1', `${fmtBRL(t.custoLancado)} lançados + ${fmtBRL(t.apagar)} a pagar sem categoria`) +
+    kpiHTML('Custo total da obra', t.custoTotal, '#2F5D8C', `${fmtBRL(t.custoLancado)} lançados + ${fmtBRL(t.apagar)} a pagar sem categoria`) +
     tileLucro(t) +
     `<div class="kpi" style="--c:#64748b"><div class="l">Resultado atual</div><div class="v ${t.resultadoAtual<-0.004?'neg':''}">${fmtBRL(t.resultadoAtual)}</div>
       <div class="s">Pago pelo cliente − custos lançados (sem os valores a pagar)</div></div>`;
@@ -1117,6 +1138,7 @@ function renderResumo(){
   $('vencs').innerHTML = pend.length ? pend.map(l=>`<tr><td class="${l.venc<hoje?'venc-atraso':''}">${fmtData(l.venc)}${l.venc<hoje?' (vencido)':''}</td><td class="wrap">${badge(l.categoria)} ${esc(l.descricao)}</td>
     <td>${esc(l.fornecedor)}</td><td class="n">${fmtBRL(l.total)}</td><td>${podePagar(l)?`<button class="btn sm pri" data-act="pagar" data-id="${l.id}" type="button">✓ Pago</button>`:''}</td></tr>`).join('')
     : `<tr><td colspan="5" class="muted">Nenhum pagamento pendente.</td></tr>`;
+  rotular($('vencs'));
   if (typeof Chart === 'undefined' || !$('tab-resumo').classList.contains('on')) return;
   const css = getComputedStyle(document.documentElement), cv = n => css.getPropertyValue(n).trim();
   const cTxt = cv('--txt'), cBd = cv('--bd'), cCard = cv('--dlg');
@@ -1143,7 +1165,7 @@ function renderResumo(){
   const et = {}; L.filter(l=>CAT_TOTAL.includes(l.categoria)).forEach(l=>{ const e = l.etapa||'Sem etapa'; et[e] = (et[e]||0) + l.total; });
   const ek = Object.keys(et).sort((a,b)=>et[b]-et[a]);
   graf('chEtapa', 'etapaVazio', ek.length>0, {type:'bar',
-    data:{labels:ek, datasets:[{data:ek.map(k=>round2(et[k])), backgroundColor:'#6366f1', borderRadius:6}]},
+    data:{labels:ek, datasets:[{data:ek.map(k=>round2(et[k])), backgroundColor:cv('--jeans'), borderRadius:6}]},
     options:{animation:false, indexAxis:'y', maintainAspectRatio:false, plugins:{legend:{display:false}, tooltip:{callbacks:{label:c=>`${fmtBRL(c.raw)} (${pct(c.raw/t.custoTotal)})`}}},
       scales:{x:eixoR$, y:{ticks:{color:cTxt}, grid:{color:cBd}}}}});
   // custos dia a dia por subcategoria
@@ -1160,11 +1182,11 @@ const COLS_LISTA = [
   {k:'data',h:'Data',f:l=>fmtData(l.data)}, {k:'categoria',h:'Categoria',f:l=>badge(l.categoria)},
   {k:'descricao',h:'Descrição',f:l=>`${esc(l.descricao)}${l._pend?' <span class="tag" title="Ainda não enviado ao Drive">⏳</span>':''}${l.cancelado?` <span class="tag" title="${esc(l.motivoCancel)}">cancelado</span>`:''}`},
   {k:'fornecedor',h:'Fornecedor',f:l=>esc(l.fornecedor)},
-  {k:'subcat',h:'Subcat./Tipo',f:l=>esc(l.subcat||l.tipo||'')}, {k:'etapa',h:'Etapa',f:l=>esc(l.etapa||'')}, {k:'forma',h:'Forma',f:l=>esc(l.forma)},
+  {k:'subcat',h:'Subcat./Tipo',o:1,f:l=>esc(l.subcat||l.tipo||'')}, {k:'etapa',h:'Etapa',o:1,f:l=>esc(l.etapa||'')}, {k:'forma',h:'Forma',f:l=>esc(l.forma)},
   {k:'qtd',h:'Qtd.',n:1,f:l=>fmtNum(l.qtd)}, {k:'unidade',h:'Un.',f:l=>esc(l.unidade)},
-  {k:'vu',h:'V. unit.',n:1,f:l=>fmtBRL(l.vu)}, {k:'total',h:'Total',n:1,f:l=>`<b>${fmtBRL(l.total)}</b>`},
+  {k:'vu',h:'V. unit.',n:1,o:1,f:l=>fmtBRL(l.vu)}, {k:'total',h:'Total',n:1,f:l=>`<b>${fmtBRL(l.total)}</b>`},
   {k:'venc',h:'Venc./Status',f:l=>ehPendente(l)?`<span class="${l.venc<hojeIso()?'venc-atraso':''}">${fmtData(l.venc)}</span> · <span class="tag">Pendente</span>`:ehPrevistoAPagar(l)?`${esc(l.status)} <span class="tag ok" title="Lançado para pagar depois">a pagar · pago</span>`:esc(l.status)},
-  {k:'criadoPor',h:'Lançado por',f:l=>esc(nomeUsuario(l.criadoPor))}
+  {k:'criadoPor',h:'Lançado por',o:1,f:l=>esc(nomeUsuario(l.criadoPor))}
 ];
 function acoesLinha(l){
   let h = '';
@@ -1183,12 +1205,16 @@ function renderLista(){
   const agr = PREFS.agrupamento || 'semana';
   const ini=$('l-ini').value, fim=$('l-fim').value, sub=$('l-sub').value, forma=$('l-forma').value, q=$('l-txt').value.trim().toLowerCase(), canc=$('l-canc').checked;
   const sit=$('l-sit').value, etapa=$('l-etapa').value;
+  const nf = [ini, fim, sub, forma, sit, etapa, canc].filter(Boolean).length + (listaCat==='dia' ? 0 : 0);
+  $('l-nfiltros').innerHTML = nf ? `<span class="tag info">${nf} ativo(s)</span>` : '';
+  if (nf && !$('l-filtros').open && !renderLista._abriu){ $('l-filtros').open = true; renderLista._abriu = true; }
+  if (!nf) renderLista._abriu = false;
   const okSit = l => !sit || (sit==='pendente' ? l.status==='Pendente' : sit==='pago' ? l.status!=='Pendente' : ehPrevistoAPagar(l));
   let L = lancObra().filter(l => (canc || !l.cancelado) && (listaCat==='todas'||l.categoria===listaCat) && (!ini||l.data>=ini) && (!fim||l.data<=fim) &&
     (!sub||l.subcat===sub) && (!forma||l.forma===forma) && okSit(l) && (!etapa||l.etapa===etapa) && (!q || [l.descricao,l.fornecedor,l.doc,l.obs,l.etapa].join(' ').toLowerCase().includes(q)));
   L.sort((a,b)=>{ const x=a[sortK], y=b[sortK]; const r = (typeof x==='number'&&typeof y==='number') ? x-y : String(x||'').localeCompare(String(y||''),'pt-BR'); return r*sortD || porData(a,b); });
   $('listaHead').innerHTML = COLS_LISTA.map(c=>`<th class="${c.n?'n':''}" data-sort="${c.k}">${c.h}${sortK===c.k?(sortD>0?' ▲':' ▼'):''}</th>`).join('') + '<th>Ações</th>';
-  const linha = l => `<tr class="${l.cancelado?'cancel':''}">${COLS_LISTA.map(c=>`<td class="${c.n?'n':''}">${c.f(l)}</td>`).join('')}<td>${acoesLinha(l)}</td></tr>`;
+  const linha = l => `<tr class="${l.cancelado?'cancel':''}">${COLS_LISTA.map(c=>`<td class="${c.n?'n':''} ${c.o?'opc':''}">${c.f(l)}</td>`).join('')}<td>${acoesLinha(l)}</td></tr>`;
   const nc = COLS_LISTA.length + 1;
   const somaAt = arr => round2(arr.filter(l=>!l.cancelado).reduce((a,l)=>a+l.total,0));
   let html = '';
@@ -1202,11 +1228,16 @@ function renderLista(){
   } else html = L.map(linha).join('');
   $('listaBody').innerHTML = html;
   $('listaFoot').innerHTML = `<tr><td colspan="10" class="n">${L.filter(l=>!l.cancelado).length} lançamento(s) — Total filtrado</td><td class="n">${fmtBRL(somaAt(L))}</td><td colspan="3"></td></tr>`;
+  rotular($('listaBody'));
 }
 
 /* ---------- histórico ---------- */
 const ACAO_NOME = {'lanc.criar':'Lançou', 'lanc.alterar':'Alterou', 'lanc.cancelar':'Cancelou', 'lanc.pagar':'Registrou pagamento', 'comprovante.anexar':'Anexou comprovante',
-  'obra.criar':'Cadastrou a obra', 'obra.alterar':'Alterou dados da obra', 'obra.arquivar':'Arquivou a obra', 'periodo.salvar':'Salvou período', 'periodo.excluir':'Excluiu período', 'relatorio.gerar':'Gerou relatório'};
+  'obra.criar':'Cadastrou a obra', 'obra.alterar':'Alterou dados da obra', 'obra.arquivar':'Arquivou a obra', 'periodo.salvar':'Salvou período', 'periodo.excluir':'Excluiu período', 'relatorio.gerar':'Gerou relatório',
+  'func.criar':'Cadastrou funcionário', 'func.alterar':'Alterou funcionário', 'presenca.salvar':'Fez a chamada', 'folha.gerar':'Lançou pagamento de diárias',
+  'obra.excluir':'Excluiu a obra', 'obra.restaurar':'Restaurou a obra', 'obra.reativar':'Reativou a obra',
+  'rdo.criar':'Criou diário de obra', 'rdo.alterar':'Alterou diário de obra', 'rdo.finalizar':'Finalizou diário de obra', 'rdo.reabrir':'Reabriu diário de obra',
+  'rdo.ciente':'Marcou ciente no diário', 'rdo.foto':'Anexou foto ao diário', 'rdo.fotoRemover':'Removeu foto do diário'};
 const CAMPO_NOME = {data:'data', descricao:'descrição', categoria:'categoria', forma:'forma', unidade:'unidade', qtd:'qtd.', vu:'valor unit.', total:'total', subcat:'subcategoria', tipo:'tipo', venc:'vencimento', fornecedor:'fornecedor', doc:'documento', etapa:'etapa', obs:'observações', nome:'nome', cidade:'cidade', prop:'proprietário', eng:'engenheiro', ini:'início'};
 async function carregarHistorico(){
   const obraId = obraAtualId();
@@ -1216,7 +1247,7 @@ async function carregarHistorico(){
     if (obraId !== obraAtualId()) return;
     $('histBody').innerHTML = r.registros.length ? r.registros.map(a=>{
       let antes={}, depois={}; try { antes = a.antes?JSON.parse(a.antes):{}; } catch(e){} try { depois = a.depois?JSON.parse(a.depois):{}; } catch(e){}
-      const reg = depois.descricao || antes.descricao || depois.arquivo || depois.nome || antes.nome || '';
+      const reg = depois.descricao || antes.descricao || depois.arquivo || depois.nome || antes.nome || (a.acao.startsWith('rdo.') && depois.data ? 'Diário de ' + fmtData(depois.data) : '') || '';
       let det = '';
       if (a.acao==='lanc.criar') det = `${CATS[depois.categoria]?CATS[depois.categoria].nome:''} · ${fmtBRL(depois.total)}`;
       else if (a.acao==='lanc.cancelar') det = `Motivo: ${depois.motivoCancel||''}`;
@@ -1225,6 +1256,7 @@ async function carregarHistorico(){
         .map(k=>`${CAMPO_NOME[k]}: ${k==='total'||k==='vu'?fmtBRL(antes[k]):esc(antes[k]??'')} → ${k==='total'||k==='vu'?fmtBRL(depois[k]):esc(depois[k]??'')}`).join('; ');
       return `<tr><td>${fmtDataHora(a.quando)}</td><td>${esc(a.usuario)}</td><td>${esc(ACAO_NOME[a.acao]||a.acao)}</td><td class="wrap">${esc(reg)}</td><td class="wrap">${a.acao.endsWith('alterar')?det:esc(det)}</td></tr>`;
     }).join('') : '<tr><td colspan="5" class="muted">Sem registros ainda (lançamentos ainda não enviados não aparecem aqui).</td></tr>';
+    rotular($('histBody'));
   } catch(e){ $('histBody').innerHTML = `<tr><td colspan="5" class="muted">${esc(e instanceof ErroRede ? 'Sem conexão. O histórico é consultado direto no servidor.' : e.message)}</td></tr>`; }
 }
 
@@ -1320,7 +1352,7 @@ function renderEquipe(){
   const presHoje = S.presencas.filter(p=>p.obraId===obraAtualId() && p.data===hoje && +p.fracao>0).length;
   $('eq-kpis').innerHTML = kpiHTML('Diárias a pagar', eq.aPagar, CATS.apagar.cor, eq.aPagar ? `${fmtNum(eq.diasAPagar)} dia(s) · ${eq.funcAPagar} funcionário(s) · desde ${fmtData(eq.maisAntigo).slice(0,5)}` : 'tudo pago') +
     kpiHTML('Diárias já lançadas em Salário', eq.pago, CATS.salario.cor, `${fmtNum(eq.dias)} dia(s) trabalhados no total`) +
-    `<div class="kpi" style="--c:#8b5cf6"><div class="l">Equipe</div><div class="v">${F.length} ativo(s)</div><div class="s">${presHoje} presente(s) hoje${FT.length>F.length?` · ${FT.length-F.length} inativo(s)`:''}</div></div>`;
+    `<div class="kpi" style="--c:#2F5D8C"><div class="l">Equipe</div><div class="v">${F.length} ativo(s)</div><div class="s">${presHoje} presente(s) hoje${FT.length>F.length?` · ${FT.length-F.length} inativo(s)`:''}</div></div>`;
   renderFolha(); renderMapa(); renderFuncs();
 }
 function marcar(funcId, v){
@@ -1362,6 +1394,7 @@ function renderFolha(){
       <td class="n">${fmtNum(r.dias)}</td><td class="wrap muted">${esc(dias.map(p=>fmtData(p.data).slice(0,5)+(+p.fracao===0.5?'½':'')).join(' · '))}</td>
       <td class="n"><b>${fmtBRL(r.total)}</b></td><td class="wrap muted">${esc(f.pix||'')}</td></tr>`;
   }).join('') : `<tr><td colspan="6" class="muted">Nenhuma diária a pagar entre ${fmtData(ini)} e ${fmtData(fim)}.</td></tr>`;
+  rotular($('fo-lista'));
   $('fo-foot').innerHTML = linhas.length ? `<tr><td></td><td>Total selecionado</td><td class="n">${fmtNum(qd)}</td><td></td><td class="n">${fmtBRL(tot)}</td><td></td></tr>` : '';
   $('fo-gerar').disabled = !linhas.length || !tot;
   $('fo-gerar').textContent = tot ? `Lançar ${fmtBRL(tot)} em Salário` : 'Lançar pagamento em Salário';
@@ -1409,6 +1442,7 @@ function renderFuncs(){
       <td class="n ${ap?'venc-atraso':''}">${fmtBRL(ap)}</td><td class="wrap">${esc([f.pix, f.telefone].filter(Boolean).join(' · '))}</td>
       <td>${pode?`<button class="btn sm" data-act="editFunc" data-id="${f.id}" type="button">Editar</button> <button class="btn sm" data-act="ativoFunc" data-id="${f.id}" type="button">${f.ativo===false?'Reativar':'Inativar'}</button>`:''}</td></tr>`;
   }).join('') : `<tr><td colspan="8" class="muted">Nenhum funcionário cadastrado.</td></tr>`;
+  rotular($('fu-lista'));
 }
 function limparFunc(){
   funcEditando = null; ['fu-nome','fu-funcao','fu-diaria','fu-pix','fu-tel'].forEach(i=>$(i).value=''); $('fu-ativo').checked = true; $('fu-erro').textContent = '';
@@ -1438,6 +1472,512 @@ async function alternarAtivoFunc(id){
   if (!ativo && !confirm(`Inativar ${f.nome}? Ele(a) sai da chamada diária, mas o histórico e as diárias a pagar continuam.`)) return;
   await enfileirar('func.salvar', {id, obraId:f.obraId, nome:f.nome, funcao:f.funcao||'', diaria:f.diaria, pix:f.pix||'', telefone:f.telefone||'', ativo});
   renderObra(); toast(`${f.nome} ${ativo?'reativado(a)':'inativado(a)'}`); sincronizar();
+}
+
+/* =====================================================================
+   PAINEL DA OBRA, ATALHOS E NAVEGAÇÃO (v1.5)
+   ===================================================================== */
+const icone = (n, c) => `<svg class="ico ${c||''}" aria-hidden="true"><use href="#${n}"/></svg>`;
+const DIA_SEM = iso => isoToDate(iso).toLocaleDateString('pt-BR',{weekday:'long'});
+function atalhosCad(){
+  const cat = k => catsPermitidas().includes(k);
+  return [
+    {go:'lancar:dia', ic:'i-recibo', t:'Despesa do dia', s:'Combustível, alimentação, hospedagem', ok:cat('dia'), grupo:'fin'},
+    {go:'lancar:material', ic:'i-caixa', t:'Material', s:'Compra de material', ok:cat('material'), grupo:'fin'},
+    {go:'lancar:mo', ic:'i-capacete', t:'Mão de obra', s:'Empreiteiro, quinzena', ok:cat('mo'), grupo:'fin'},
+    {go:'lancar:cliente', ic:'i-entrada', t:'Recebimento do cliente', s:'Sinal, medição, parcela', ok:cat('cliente'), grupo:'fin'},
+    {go:'lancar:enviado', ic:'i-envio', t:'Valor enviado', s:'Dinheiro para os custos', ok:cat('enviado'), grupo:'fin'},
+    {go:'lancar:apagar', ic:'i-relogio', t:'Conta a pagar', s:'Com vencimento', ok:cat('apagar'), grupo:'fin'},
+    {go:'equipe:chamada', ic:'i-check', t:'Chamada do dia', s:'Presença da equipe', ok:podeEquipe(), grupo:'eq'},
+    {go:'rdo:hoje', ic:'i-diario', t:'Diário de obra', s:'Relatório de hoje', ok:podeRdo(), grupo:'eq'},
+    {go:'equipe:func', ic:'i-pessoa', t:'Funcionário', s:'Cadastrar na equipe', ok:podeEquipe(), grupo:'eq'},
+    {go:'equipe:folha', ic:'i-dinheiro', t:'Pagar diárias', s:'Lançar em Salário', ok:podeEquipe(), grupo:'eq'}
+  ].filter(a=>a.ok);
+}
+const ATALHOS_CHK = [
+  {go:'resumo', ic:'i-grafico', t:'Resumo financeiro', s:'Lucro, custos e orçamento'},
+  {go:'lista', ic:'i-lista', t:'Lançamentos', s:'Todos os registros'},
+  {go:'lista:pendente', ic:'i-relogio', t:'Pagamentos pendentes', s:'Vencimentos'},
+  {go:'rdo:lista', ic:'i-diario', t:'Diários de obra', s:'Relatórios registrados'},
+  {go:'equipe:mapa', ic:'i-calendario', t:'Mapa de presença', s:'Dias trabalhados'},
+  {go:'hist', ic:'i-historico', t:'Histórico', s:'Quem lançou e alterou'},
+  {go:'obra', ic:'i-obra', t:'Dados da obra', s:'Contrato, orçamento, prazo'}
+];
+const tilesHTML = (lista, cls) => lista.map(a=>`<button class="tile ${cls||''}" type="button" data-go="${a.go}"><span class="t-ic">${icone(a.ic)}</span><b>${esc(a.t)}</b><small>${esc(a.s)}</small></button>`).join('');
+
+function renderPainel(){
+  if (!obraAtualId()) return;
+  const o = obraAtual(), hoje = hojeIso(), L = ativos(), t = totais(L), eq = equipeTotais(o.id), an = analise(o, t, eq);
+  $('pn-data').textContent = isoToDate(hoje).toLocaleDateString('pt-BR',{weekday:'long', day:'numeric', month:'long', year:'numeric'});
+  const F = funcObra(false), ph = presObra().filter(p=>p.data===hoje), presentes = ph.filter(p=>+p.fracao>0).length, rh = rdoDe(hoje);
+  const card = (cls, ic, tit, val, btn) => `<div class="hoje ${cls}"><div class="h-top"><span class="h-ic">${icone(ic)}</span><div><div class="h-tit">${tit}</div><div class="h-val">${val}</div></div></div>${btn||''}</div>`;
+  const B = (go, txt, cta) => `<button class="btn sm ${cta?'cta':''}" type="button" data-go="${go}">${txt}</button>`;
+  let h = '';
+  if (!F.length) h += card('', 'i-equipe', 'Chamada de hoje', 'Sem equipe cadastrada', podeEquipe() ? B('equipe:func','Cadastrar funcionário') : '');
+  else if (!ph.length) h += card(podeEquipe()?'pendente':'', 'i-check', 'Chamada de hoje', 'Ainda não feita', podeEquipe() ? B('equipe:chamada','Fazer chamada',true) : B('equipe:chamada','Ver equipe'));
+  else h += card('feito', 'i-check', 'Chamada de hoje', `${presentes} de ${F.length} presente(s)`, B('equipe:chamada', podeEquipe() ? 'Ver ou corrigir' : 'Ver'));
+  if (!rh) h += card(podeRdo()?'pendente':'', 'i-diario', 'Diário de obra de hoje', 'Não preenchido', podeRdo() ? B('rdo:hoje','Preencher diário',true) : '');
+  else { const fin = rh.status==='finalizado';
+    h += card(fin?'feito':'pendente', 'i-diario', 'Diário de obra de hoje', fin ? (rh.ciente ? 'Finalizado · ciente ✓' : 'Finalizado') : 'Rascunho — falta finalizar', B('rdo:hoje', fin ? 'Ver diário' : (podeRdo() ? 'Continuar' : 'Ver'), !fin && podeRdo())); }
+  h += card(t.qVencido?'pendente':'', 'i-relogio', 'Pagamentos pendentes', t.qPend ? `${t.qPend} · ${fmtBRL(t.pend)}${t.qVencido?` · ${t.qVencido} vencido(s)`:''}` : 'Nada pendente', t.qPend ? B('lista:pendente','Ver pendentes') : '');
+  $('pn-hoje').innerHTML = h;
+  const ord = {crit:0, aviso:1, info:2, ok:3}, sim = {crit:'⚠', aviso:'!', info:'i', ok:'✓'};
+  const al = an.alertas.slice().sort((a,b)=>ord[a.nivel]-ord[b.nivel]).slice(0,2);
+  const falta = podeRdo() ? diasSemDiario() : [];
+  $('pn-alertas').innerHTML = al.map(x=>`<button class="alerta alerta-${x.nivel}" type="button" data-go="resumo">${sim[x.nivel]} ${esc(x.texto)} <u>Ver resumo</u></button>`).join('') +
+    (falta.length ? `<button class="alerta alerta-aviso" type="button" data-go="rdo:lista">! ${falta.length} dia(s) com equipe trabalhando e sem diário de obra (${falta.slice(0,4).map(d=>fmtData(d).slice(0,5)).join(', ')}${falta.length>4?'…':''}). <u>Ver diários</u></button>` : '');
+  $('pn-kpis').innerHTML = tileLucro(t, 'span2') +
+    kpiHTML('Custo total da obra', t.custoTotal, '#2F5D8C', `${L.length} lançamento(s)`) +
+    kpiHTML('Pago pelo cliente', t.cliente, CATS.cliente.cor, an.contrato>0 ? `${pct(an.pctRecebido)} do contrato` : `${t.qCliente} recebimento(s)`) +
+    (eq.aPagar ? kpiHTML('Diárias da equipe a pagar', eq.aPagar, CATS.salario.cor, `${fmtNum(eq.diasAPagar)} dia(s) trabalhados`) : kpiHTML('Valor a pagar pendente', t.pend, CATS.apagar.cor, t.qPend ? `próximo ${fmtData(t.proxVenc)}` : 'nada pendente'));
+  $('pn-cad').innerHTML = tilesHTML(atalhosCad(), 'cad');
+  $('pn-chk').innerHTML = tilesHTML(ATALHOS_CHK);
+  const ult = lancObra().filter(l=>!l.cancelado).sort((a,b)=>String(b.criadoEm||'').localeCompare(String(a.criadoEm||''))).slice(0,5);
+  $('pn-ult').innerHTML = ult.length ? ult.map(l=>`<div class="ls-item"><div class="ls-t"><b>${esc(l.descricao)}${l._pend?' <span class="tag">⏳</span>':''}</b><small>${fmtData(l.data)} · ${esc(CATS[l.categoria].nome)}</small></div><b>${fmtBRL(l.total)}</b></div>`).join('')
+    : '<p class="muted">Nenhum lançamento ainda.</p>';
+  const rs = rdosObra().slice().reverse().slice(0,4);
+  $('pn-rdo').innerHTML = rs.length ? rs.map(r=>`<div class="ls-item"><div class="ls-t"><b>Nº ${numRdo(r)} — ${fmtData(r.data)} <span class="muted">${esc(DIA_SEM(r.data))}</span></b>
+      <small>${ICL(r.climaManha)}${ICL(r.climaTarde)} ${(r.atividades||[]).length} atividade(s) · efetivo ${totalEfetivo(r)}</small></div>
+      ${tagRdo(r)} <button class="btn sm" type="button" data-go="rdo:data:${r.data}">Abrir</button></div>`).join('')
+    : `<p class="muted">Nenhum diário registrado.</p>`;
+}
+
+/** Abre a seção pedida (atalhos do Painel, folha "Cadastrar" e "Mais"). */
+function irPara(go){
+  fecharSheet();
+  const [t, x, y] = go.split(':');
+  if (t==='lancar'){
+    if (!editingId) limparForm(false);
+    if (x && catsPermitidas().includes(x)){ $('f-cat').value = x; updateFormVisibility(); }
+    abrirTab('lancar');
+    return;
+  }
+  if (t==='equipe'){
+    abrirTab('equipe', !!x);
+    const alvo = {chamada:'cardChamada', func:'cardFunc', folha:'cardFolha', mapa:'cardMapa'}[x];
+    if (alvo) rolarPara(alvo);
+    if (x==='func') setTimeout(()=>$('fu-nome').focus({preventScroll:true}), 350);
+    return;
+  }
+  if (t==='rdo'){
+    abrirTab('rdo', x==='lista');
+    if (x==='hoje') abrirRdoData(hojeIso());
+    if (x==='data' && y) abrirRdoData(y);
+    if (x==='lista') rolarPara('rdoListaCard');
+    return;
+  }
+  if (t==='lista'){ if (x==='pendente'){ listaCat='todas'; $('l-sit').value='pendente'; } else if (x!=='manter') $('l-sit').value=''; abrirTab('lista'); renderLista(); return; }
+  abrirTab(t);
+}
+function rolarPara(id){ setTimeout(()=>{ const el = $(id); if (el) el.scrollIntoView({behavior:'smooth', block:'start'}); }, 60); }
+
+/* ---------- folhas inferiores ---------- */
+function abrirSheet(titulo, html){ $('sh-titulo').textContent = titulo; $('sh-corpo').innerHTML = html; if (!$('dlgSheet').open) $('dlgSheet').showModal(); }
+function fecharSheet(){ if ($('dlgSheet').open) $('dlgSheet').close(); }
+const itemMenu = (ic, txt, sub, attr, on) => `<button type="button" ${attr} class="${on?'on':''}">${icone(ic)}<span>${esc(txt)}${sub?`<small>${esc(sub)}</small>`:''}</span></button>`;
+function abrirCadastrar(){
+  const a = atalhosCad(), fin = a.filter(x=>x.grupo==='fin'), eq = a.filter(x=>x.grupo==='eq');
+  abrirSheet('Cadastrar', (fin.length ? `<h3>Financeiro</h3><div class="tiles">${tilesHTML(fin,'cad')}</div>` : '') +
+    (eq.length ? `<h3>Equipe e diário de obra</h3><div class="tiles">${tilesHTML(eq,'cad')}</div>` : ''));
+}
+function abrirMais(){
+  const atual = abaAtual;
+  abrirSheet('Mais opções', `<div class="menu-lista">
+    ${itemMenu('i-grafico','Resumo financeiro','Lucro, custos, orçamento e gráficos','data-go="resumo"', atual==='resumo')}
+    ${itemMenu('i-lista','Lançamentos','Lista completa com filtros','data-go="lista"', atual==='lista')}
+    ${itemMenu('i-recibo','Novo lançamento','Formulário completo','data-go="lancar"', atual==='lancar')}
+    ${itemMenu('i-historico','Histórico de alterações','Quem lançou, alterou ou cancelou','data-go="hist"', atual==='hist')}
+    ${itemMenu('i-obra','Dados da obra','Contrato, orçamento, prazo e períodos','data-go="obra"', atual==='obra')}
+    ${itemMenu('i-excel','Gerar Excel','Relatório completo da obra','data-menu="excel"')}
+    ${itemMenu('i-tema','Tema: '+nomeTema(),'Toque para alternar','data-menu="tema"')}
+    ${itemMenu('i-voltar','Voltar ao início','Lista de obras','data-menu="inicio"')}</div>`);
+}
+function abrirMenuHome(){
+  abrirSheet('Menu', `<div class="menu-lista">
+    ${ehAdmin() ? itemMenu('i-admin','Painel do administrador','Obras, usuários e acessos','data-menu="admin"') : ''}
+    ${itemMenu('i-tema','Tema: '+nomeTema(),'Toque para alternar','data-menu="tema"')}
+    ${itemMenu('i-chave','Trocar minha senha','','data-menu="senha"')}
+    ${itemMenu('i-sair','Sair','Encerrar a sessão neste aparelho','data-menu="sair"')}</div>`);
+}
+function acaoMenu(m){
+  if (m==='tema'){ alternarTema(); const t = $('dlgSheet').querySelector('[data-menu="tema"] span'); if (t) t.firstChild.textContent = 'Tema: '+nomeTema(); return; }
+  fecharSheet();
+  if (m==='excel') gerarExcel();
+  if (m==='inicio') irInicio();
+  if (m==='admin') location.hash = '#/admin';
+  if (m==='sair') sair();
+  if (m==='senha') $('btnMinhaSenha').click();
+}
+
+/* ---------- tabelas que viram cartões no celular ---------- */
+function rotular(tbody){
+  const tab = tbody && tbody.closest('table'); if (!tab) return;
+  const ths = [...tab.querySelectorAll('thead th')].map(th=>th.textContent.replace(/[▲▼]/g,'').trim());
+  tbody.querySelectorAll('tr').forEach(tr=>{ let i = 0; [...tr.children].forEach(td=>{ const span = +td.colSpan || 1; if (span===1 && ths[i] && !td.dataset.label) td.dataset.label = ths[i]; i += span; }); });
+}
+
+/* =====================================================================
+   DIÁRIO DE OBRA (RDO) — v1.5
+   ===================================================================== */
+const CLIMAS = [{v:'Bom',ic:'☀️'},{v:'Nublado',ic:'☁️'},{v:'Chuva fraca',ic:'🌦️'},{v:'Chuva forte',ic:'⛈️'}];
+const CONDICOES = ['Praticável','Parcialmente praticável','Impraticável'];
+const SIT_ATIV = ['Iniciada','Em andamento','Concluída','Paralisada'];
+const SIT_EQUIP = ['Operando','Parado','Em manutenção'];
+const MAX_FOTOS = 12;
+const ICL = v => (CLIMAS.find(c=>c.v===v)||{}).ic || '';
+const rdosObra = () => (S.rdos||[]).filter(r=>r.obraId===obraAtualId()).sort((a,b)=>a.data.localeCompare(b.data));
+const rdoDe = data => (S.rdos||[]).find(r=>r.obraId===obraAtualId() && r.data===data);
+const numRdo = r => rdosObra().findIndex(x=>x.id===r.id) + 1;
+const podeRdo = () => !ehProp();
+const totalEfetivo = r => { const e = r.efetivo||{}; return (e.equipe||[]).reduce((s,x)=>s+(+x.qtd||0),0) + (e.terceiros||[]).reduce((s,x)=>s+(+x.qtd||0),0); };
+const tagRdo = r => r.status==='finalizado' ? `<span class="tag ok">Finalizado${r.ciente?' · ciente ✓':''}</span>` : `<span class="tag">Rascunho</span>`;
+function exigeApi5(el){
+  if (BASE && (BASE.api||1) < 5){ const m = 'O servidor ainda não guarda o diário de obra. O administrador precisa concluir a Parte 1 da atualização (Google).'; if (el) el.textContent = m; else toast(m); return false; }
+  return true;
+}
+function efetivoDaChamada(data){
+  const m = {};
+  presObra().filter(p=>p.data===data && +p.fracao>0).forEach(p=>{ const f = S.func.find(x=>x.id===p.funcId); const k = (f && f.funcao) || 'Sem função'; m[k] = (m[k]||0) + 1; });
+  return Object.entries(m).sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0],'pt-BR')).map(([funcao,qtd])=>({funcao, qtd}));
+}
+/** Dias (últimos 30) com presença registrada e sem diário. */
+function diasSemDiario(){
+  const hoje = hojeIso(), lim = new Date(); lim.setDate(lim.getDate()-30); const de = dateToIso(lim);
+  const dias = [...new Set(presObra().filter(p=>+p.fracao>0 && p.data<hoje && p.data>=de).map(p=>p.data))];
+  return dias.filter(d=>!rdoDe(d)).sort().reverse();
+}
+let rdoData = '', rdoEd = null, rdoSujo = false, abaAtual = 'painel';
+const FOTOS = new Map();
+function rdoNovo(data){
+  return {id:null, data, horaIni:'07:00', horaFim:'17:00', climaManha:'', climaTarde:'', condicao:'', efetivo:{equipe:efetivoDaChamada(data), terceiros:[]},
+    atividades:[], equipamentos:[], ocorrencias:'', visitas:'', materiais:'', obs:'', fotos:[], status:'novo', novas:[], remover:[]};
+}
+function carregarRdo(data){
+  rdoData = data;
+  const r = rdoDe(data);
+  rdoEd = r ? {...clone(r), novas:[], remover:[]} : rdoNovo(data);
+  rdoEd.efetivo = rdoEd.efetivo || {equipe:[], terceiros:[]};
+  rdoEd.efetivo.equipe = rdoEd.efetivo.equipe || []; rdoEd.efetivo.terceiros = rdoEd.efetivo.terceiros || [];
+  ['atividades','equipamentos','fotos'].forEach(k=>{ rdoEd[k] = rdoEd[k] || []; });
+  rdoSujo = false;
+}
+function abrirRdoData(data){
+  if (!data) return false;
+  if (rdoSujo && data!==rdoData && !confirm('Há alterações não salvas neste diário. Descartar?')){ $('rdo-data').value = rdoData; return false; }
+  carregarRdo(data); renderRdo(); return true;
+}
+function renderRdo(){
+  if (!obraAtualId()) return;
+  if (!rdoData) carregarRdo(hojeIso());
+  else if (!rdoSujo) carregarRdo(rdoData);   // sem alterações pendentes: mostra o que veio do servidor
+  desenharRdo(); renderRdoLista();
+}
+const sel = (k, lista, v, dis) => `<select data-k="${k}" ${dis?'disabled':''}>${lista.map(x=>`<option ${x===v?'selected':''}>${esc(x)}</option>`).join('')}</select>`;
+function desenharRdo(){
+  const r = rdoEd, salvo = rdoDe(rdoData), fin = !!salvo && salvo.status==='finalizado', pode = podeRdo(), ed = pode && !fin;
+  $('rdo-data').value = rdoData;
+  $('rdo-num').textContent = salvo ? `nº ${numRdo(salvo)}` : '';
+  let st = `<span class="tag info" style="text-transform:capitalize">${esc(DIA_SEM(rdoData))}</span>`;
+  if (!salvo) st += pode ? `<span class="tag">Novo — ainda não salvo</span>` : `<span class="muted">Nenhum diário registrado nesta data.</span>`;
+  else {
+    st += fin ? `<span class="tag ok">Finalizado por ${esc(nomeUsuario(salvo.finalizadoPor)||'—')} em ${fmtDataHora(salvo.finalizadoEm)}</span>` : `<span class="tag">Rascunho</span>`;
+    if (salvo._pend) st += `<span class="tag">⏳ a enviar</span>`;
+    if (salvo.ciente) st += `<span class="tag ok">Ciente: ${esc(salvo.ciente.nome||'')}</span>`;
+    if (!fin && !pode) st += `<span class="muted">O engenheiro ainda não finalizou este diário.</span>`;
+  }
+  if (rdoSujo) st += `<span class="tag bad">Alterações não salvas</span>`;
+  $('rdo-status').innerHTML = st;
+  $('rdo-form').hidden = !pode && !salvo;
+  // jornada e clima
+  $('rdo-hi').value = r.horaIni||''; $('rdo-hf').value = r.horaFim||''; $('rdo-hi').disabled = $('rdo-hf').disabled = !ed;
+  const chips = (id, lista, campo) => { $(id).innerHTML = lista.map(o=>{ const v = o.v||o; return `<button type="button" class="opc-chip ${r[campo]===v?'on':''}" data-opc="${campo}" data-v="${esc(v)}" aria-pressed="${r[campo]===v}" ${ed?'':'disabled'}>${o.ic?o.ic+' ':''}${esc(v)}</button>`; }).join(''); };
+  chips('rdo-cm', CLIMAS, 'climaManha'); chips('rdo-ct', CLIMAS, 'climaTarde'); chips('rdo-cond', CONDICOES, 'condicao');
+  // efetivo
+  const ch = efetivoDaChamada(rdoData), nCh = ch.reduce((s,x)=>s+x.qtd,0);
+  $('rdo-efNota').textContent = nCh ? `Chamada de ${fmtData(rdoData)}: ${nCh} pessoa(s) presente(s). Ajuste se houver mais gente na obra.`
+    : (pode ? 'Sem chamada registrada nesta data: informe o efetivo aqui ou faça a chamada na aba Equipe.' : '');
+  const rm = (tipo, i) => ed ? `<button class="btn sm danger rm" type="button" data-rdo-rm="${tipo}" data-i="${i}" aria-label="Remover">✕</button>` : '';
+  const inp = (k, v, extra) => `<input data-k="${k}" value="${esc(v??'')}" ${extra||''} ${ed?'':'disabled'}>`;
+  $('rdo-efet').innerHTML = r.efetivo.equipe.map((x,i)=>`<div class="rdo-linha efet"><div><label>Função</label>${inp('funcao',x.funcao,'list="dl-funcao" maxlength="60"')}</div>
+    <div><label>Pessoas</label>${inp('qtd',x.qtd,'inputmode="numeric" maxlength="3"')}</div>${rm('efet',i)}</div>`).join('') || (ed ? '' : '<p class="muted">Não informado.</p>');
+  $('rdo-terc').innerHTML = r.efetivo.terceiros.map((x,i)=>`<div class="rdo-linha terc"><div><label>Empresa / equipe</label>${inp('nome',x.nome,'maxlength="80"')}</div>
+    <div><label>Pessoas</label>${inp('qtd',x.qtd,'inputmode="numeric" maxlength="3"')}</div>${rm('terc',i)}</div>`).join('') || (ed ? '' : '<p class="muted">Nenhum.</p>');
+  $('rdo-ativ').innerHTML = r.atividades.map((x,i)=>`<div class="rdo-linha ativ"><div><label>Atividade</label>${inp('descricao',x.descricao,'list="dl-ativ" maxlength="300"')}</div>
+    <div><label>Etapa</label>${inp('etapa',x.etapa,'list="dl-etapa" maxlength="60"')}</div><div><label>Situação</label>${sel('situacao',SIT_ATIV,x.situacao||'Em andamento',!ed)}</div>
+    <div><label>% feito</label>${inp('pct',x.pct,'inputmode="numeric" maxlength="3"')}</div>${rm('ativ',i)}</div>`).join('') || (ed ? '<p class="muted">Toque em "+ Atividade" para registrar o que foi feito hoje.</p>' : '<p class="muted">Nenhuma.</p>');
+  $('rdo-equip').innerHTML = r.equipamentos.map((x,i)=>`<div class="rdo-linha equip"><div><label>Equipamento</label>${inp('nome',x.nome,'list="dl-equip" maxlength="80"')}</div>
+    <div><label>Qtd.</label>${inp('qtd',x.qtd,'inputmode="numeric" maxlength="3"')}</div><div><label>Situação</label>${sel('situacao',SIT_EQUIP,x.situacao||'Operando',!ed)}</div>${rm('equip',i)}</div>`).join('') || (ed ? '' : '<p class="muted">Nenhum.</p>');
+  document.querySelectorAll('#rdo-form .rdo-add').forEach(b=>b.hidden = !ed);
+  $('rdo-efChamada').hidden = !ed || !nCh;
+  const ant = rdosObra().filter(x=>x.data<rdoData).pop();
+  $('rdo-copAtiv').hidden = !ed || !ant || !(ant.atividades||[]).some(a=>a.situacao!=='Concluída');
+  $('rdo-copEquip').hidden = !ed || !ant || !(ant.equipamentos||[]).length;
+  ['rdo-ocor','rdo-mat','rdo-vis','rdo-obs'].forEach((id,i)=>{ const k = ['ocorrencias','materiais','visitas','obs'][i]; $(id).value = r[k]||''; $(id).disabled = !ed; $(id).closest('.fld').hidden = !ed && !(r[k]||'').trim(); });
+  // materiais lançados no dia
+  const mats = ativos().filter(l=>l.categoria==='material' && l.data===rdoData);
+  $('rdo-matSug').hidden = !ed || !mats.length;
+  $('rdo-matSug').innerHTML = mats.length ? `<button class="btn sm" type="button" id="rdo-matIncluir">Incluir os ${mats.length} material(is) lançado(s) neste dia</button>` : '';
+  // listas de sugestão
+  const todas = rdosObra();
+  $('dl-ativ').innerHTML = [...new Set(todas.flatMap(x=>(x.atividades||[]).map(a=>a.descricao)))].slice(-200).map(v=>`<option value="${esc(v)}">`).join('');
+  $('dl-equip').innerHTML = [...new Set(['Betoneira','Andaime','Martelete','Escavadeira','Retroescavadeira','Caminhão basculante','Vibrador de concreto','Serra circular','Compactador de solo','Guincho',
+    ...todas.flatMap(x=>(x.equipamentos||[]).map(a=>a.nome))])].map(v=>`<option value="${esc(v)}">`).join('');
+  $('dl-funcao').innerHTML = FUNCOES.map(x=>`<option value="${esc(x)}">`).join('');
+  desenharFotos(ed);
+  // ações
+  $('rdo-salvar').hidden = $('rdo-finalizar').hidden = !ed;
+  $('rdo-reabrir').hidden = !(fin && ehAdmin());
+  $('rdo-compartilhar').hidden = $('rdo-imprimir').hidden = !salvo && !rdoSujo;
+  $('rdo-erro').textContent = '';
+  // ciente do proprietário
+  const c = salvo && salvo.ciente;
+  $('rdo-cienteCard').hidden = !(fin && (c || ehProp() || ehAdmin()));
+  $('rdo-cienteInfo').innerHTML = c ? `<div class="ciente-box"><b>${esc(c.nome)}</b> marcou ciente em ${fmtDataHora(c.em)}${c.comentario?`:\n${esc(c.comentario)}`:'.'}</div>` : '<p class="muted" style="margin:0">O proprietário ainda não marcou ciente.</p>';
+  $('rdo-cienteForm').hidden = !(fin && !c && (ehProp() || ehAdmin()));
+}
+function desenharFotos(ed){
+  const r = rdoEd, todas = [...r.fotos.map(f=>({...f, nova:false})), ...r.novas.map(f=>({...f, nova:true}))];
+  $('rdo-fotoCont').textContent = `${todas.length} de ${MAX_FOTOS}`;
+  document.querySelector('label[for=rdo-fotoIn]').hidden = !ed || todas.length >= MAX_FOTOS;
+  $('rdo-fotos').innerHTML = todas.length ? todas.map(f=>{
+    const src = f.nova ? f.preview : fotoSrc(f.fotoId);
+    return `<div class="foto"><div class="f-img" id="fimg-${f.fotoId}">${src ? `<img src="${src}" alt="${esc(f.legenda||'Foto do diário')}" data-foto-ver="${f.fotoId}">` : (navigator.onLine ? 'Carregando…' : '📷 Aparece com internet')}</div>
+      <input data-foto-leg="${f.fotoId}" value="${esc(f.legenda||'')}" placeholder="Legenda" maxlength="200" ${ed?'':'disabled'}>
+      <div class="f-acoes">${f.nova?'<span class="tag">não salva</span>':(f._pend?'<span class="tag">⏳</span>':'<span></span>')}${ed?`<button class="btn sm danger" type="button" data-foto-rm="${f.fotoId}">Remover</button>`:''}</div></div>`;
+  }).join('') : '<p class="muted" style="grid-column:1/-1;margin:0">Nenhuma foto.</p>';
+  carregarFotosFaltando();
+}
+function fotoSrc(fotoId){
+  if (FOTOS.has(fotoId)) return FOTOS.get(fotoId);
+  const op = FILA.find(o=>o.tipo==='rdo.foto' && o.dados.fotoId===fotoId);
+  return op ? `data:${op.dados.mime};base64,${op.dados.base64}` : '';
+}
+let carregandoFotos = false;
+async function carregarFotosFaltando(){
+  if (carregandoFotos || !navigator.onLine || !rdoEd || !rdoEd.id) return;
+  carregandoFotos = true;
+  try {
+    for (const f of rdoEd.fotos){
+      if (fotoSrc(f.fotoId) || f._pend) continue;
+      try { const x = await api('rdoFoto', {rdoId:rdoEd.id, fotoId:f.fotoId}); FOTOS.set(f.fotoId, `data:${x.mime};base64,${x.base64}`); }
+      catch(e){ const el = $('fimg-'+f.fotoId); if (el) el.textContent = 'Não foi possível carregar'; continue; }
+      const el = $('fimg-'+f.fotoId); if (el) el.innerHTML = `<img src="${FOTOS.get(f.fotoId)}" alt="${esc(f.legenda||'Foto do diário')}" data-foto-ver="${f.fotoId}">`;
+    }
+  } finally { carregandoFotos = false; }
+}
+function lerRdoForm(){
+  const r = rdoEd; if (!r || !podeRdo()) return;
+  const salvo = rdoDe(rdoData); if (salvo && salvo.status==='finalizado') return;
+  r.horaIni = $('rdo-hi').value; r.horaFim = $('rdo-hf').value;
+  r.ocorrencias = $('rdo-ocor').value; r.materiais = $('rdo-mat').value; r.visitas = $('rdo-vis').value; r.obs = $('rdo-obs').value;
+  const ler = (cont, campos) => [...$(cont).querySelectorAll('.rdo-linha')].map(el=>{ const o = {}; campos.forEach(k=>{ const i = el.querySelector(`[data-k="${k}"]`); o[k] = i ? i.value : ''; }); return o; });
+  const q = v => { const n = parseInt(String(v).replace(/\D/g,''),10); return isFinite(n) ? n : 0; };
+  r.efetivo = {equipe: ler('rdo-efet',['funcao','qtd']).map(x=>({funcao:x.funcao.trim(), qtd:q(x.qtd)})),
+    terceiros: ler('rdo-terc',['nome','qtd']).map(x=>({nome:x.nome.trim(), qtd:q(x.qtd)}))};
+  r.atividades = ler('rdo-ativ',['descricao','etapa','situacao','pct']).map(x=>({descricao:x.descricao.trim(), etapa:x.etapa.trim(), situacao:x.situacao||'Em andamento',
+    pct: String(x.pct).trim()==='' ? '' : Math.max(0, Math.min(100, q(x.pct)))}));
+  r.equipamentos = ler('rdo-equip',['nome','qtd','situacao']).map(x=>({nome:x.nome.trim(), qtd:q(x.qtd)||1, situacao:x.situacao||'Operando'}));
+  document.querySelectorAll('#rdo-fotos [data-foto-leg]').forEach(i=>{ const f = r.fotos.find(x=>x.fotoId===i.dataset.fotoLeg) || r.novas.find(x=>x.fotoId===i.dataset.fotoLeg); if (f) f.legenda = i.value; });
+}
+function marcarSujo(){ if (!rdoSujo){ rdoSujo = true; const s = $('rdo-status'); if (s && !s.querySelector('.tag.bad')) s.insertAdjacentHTML('beforeend','<span class="tag bad">Alterações não salvas</span>'); $('rdo-compartilhar').hidden = $('rdo-imprimir').hidden = false; } }
+function rdoAdd(tipo){
+  lerRdoForm();
+  const r = rdoEd, novo = {efet:()=>r.efetivo.equipe.push({funcao:'', qtd:''}), terc:()=>r.efetivo.terceiros.push({nome:'', qtd:''}),
+    ativ:()=>r.atividades.push({descricao:'', etapa:'', situacao:'Em andamento', pct:''}), equip:()=>r.equipamentos.push({nome:'', qtd:1, situacao:'Operando'})}[tipo];
+  if (!novo) return; novo(); rdoSujo = true; desenharRdo();
+  const cont = {efet:'rdo-efet', terc:'rdo-terc', ativ:'rdo-ativ', equip:'rdo-equip'}[tipo];
+  const linhas = $(cont).querySelectorAll('.rdo-linha'); const ult = linhas[linhas.length-1];
+  if (ult){ ult.scrollIntoView({block:'center', behavior:'smooth'}); ult.querySelector('input').focus({preventScroll:true}); }
+}
+function rdoRm(tipo, i){
+  lerRdoForm(); const r = rdoEd;
+  ({efet:r.efetivo.equipe, terc:r.efetivo.terceiros, ativ:r.atividades, equip:r.equipamentos}[tipo]).splice(+i, 1);
+  rdoSujo = true; desenharRdo();
+}
+function rdoOpcao(campo, v){ lerRdoForm(); rdoEd[campo] = rdoEd[campo]===v ? '' : v; rdoSujo = true; desenharRdo(); }
+function rdoPelaChamada(){
+  lerRdoForm(); const ch = efetivoDaChamada(rdoData);
+  if (!ch.length){ toast(`Nenhuma presença registrada em ${fmtData(rdoData)}. Faça a chamada na aba Equipe.`); return; }
+  rdoEd.efetivo.equipe = ch; rdoSujo = true; desenharRdo(); toast('Efetivo preenchido pela chamada do dia');
+}
+function rdoCopiar(tipo){
+  lerRdoForm(); const ant = rdosObra().filter(x=>x.data<rdoData).pop(); if (!ant) return;
+  if (tipo==='ativ'){
+    const ja = new Set(rdoEd.atividades.map(a=>a.descricao.toLowerCase()));
+    const novas = (ant.atividades||[]).filter(a=>a.situacao!=='Concluída' && !ja.has(a.descricao.toLowerCase())).map(a=>({...a, situacao:'Em andamento'}));
+    rdoEd.atividades.push(...novas); toast(`${novas.length} atividade(s) copiada(s) do diário de ${fmtData(ant.data)}`);
+  } else {
+    const ja = new Set(rdoEd.equipamentos.map(a=>a.nome.toLowerCase()));
+    const novos = (ant.equipamentos||[]).filter(a=>!ja.has(a.nome.toLowerCase())).map(a=>({...a}));
+    rdoEd.equipamentos.push(...novos); toast(`${novos.length} equipamento(s) copiado(s)`);
+  }
+  rdoSujo = true; desenharRdo();
+}
+function rdoIncluirMateriais(){
+  lerRdoForm();
+  const mats = ativos().filter(l=>l.categoria==='material' && l.data===rdoData);
+  const txt = mats.map(l=>`- ${fmtNum(l.qtd)} ${l.unidade} ${l.descricao}${l.fornecedor?` (${l.fornecedor})`:''}`).join('\n');
+  rdoEd.materiais = [rdoEd.materiais.trim(), txt].filter(Boolean).join('\n'); rdoSujo = true; desenharRdo();
+}
+async function reduzirImagem(file, max, q){
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, falha)=>{ const i = new Image(); i.onload = () => ok(i); i.onerror = () => falha(new Error('Não foi possível ler a imagem.')); i.src = url; });
+    const e = Math.min(1, max/Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth*e); c.height = Math.round(img.naturalHeight*e);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const dataUrl = c.toDataURL('image/jpeg', q);
+    return {mime:'image/jpeg', base64:dataUrl.split(',')[1], preview:dataUrl, nome:file.name.replace(/\.\w+$/,'')+'.jpg'};
+  } finally { URL.revokeObjectURL(url); }
+}
+async function rdoFotosEscolhidas(){
+  const arqs = [...$('rdo-fotoIn').files]; $('rdo-fotoIn').value = '';
+  if (!arqs.length) return;
+  lerRdoForm();
+  const livre = MAX_FOTOS - rdoEd.fotos.length - rdoEd.novas.length;
+  if (arqs.length > livre) toast(`Limite de ${MAX_FOTOS} fotos por diário: ${Math.max(livre,0)} foto(s) adicionada(s).`);
+  for (const f of arqs.slice(0, Math.max(livre,0))){
+    if (!f.type.startsWith('image/')){ toast('Escolha apenas fotos.'); continue; }
+    try { const x = await reduzirImagem(f, 1280, 0.72); rdoEd.novas.push({fotoId:uid(), ...x, legenda:''}); } catch(e){ toast(e.message); }
+  }
+  rdoSujo = true; desenharRdo();
+}
+function rdoFotoRm(fotoId){
+  lerRdoForm(); const r = rdoEd;
+  if (r.novas.some(f=>f.fotoId===fotoId)) r.novas = r.novas.filter(f=>f.fotoId!==fotoId);
+  else { r.fotos = r.fotos.filter(f=>f.fotoId!==fotoId); r.remover.push(fotoId); }
+  rdoSujo = true; desenharRdo();
+}
+function verFoto(fotoId){
+  const f = rdoEd && ([...rdoEd.fotos, ...rdoEd.novas].find(x=>x.fotoId===fotoId)); const src = (f && f.preview) || fotoSrc(fotoId); if (!src) return;
+  $('ft-titulo').textContent = (f && f.legenda) || 'Foto do diário'; $('ft-visor').innerHTML = `<img src="${src}" alt="">`; $('dlgFoto').showModal();
+}
+async function salvarRdo(finalizar){
+  const e = $('rdo-erro');
+  if (!exigeApi5(e)) return;
+  lerRdoForm(); const r = rdoEd;
+  if (r.horaIni && r.horaFim && r.horaFim <= r.horaIni){ e.textContent = 'O fim da jornada deve ser depois do início.'; return; }
+  const atividades = r.atividades.filter(a=>a.descricao), efetivo = {equipe:r.efetivo.equipe.filter(x=>x.funcao && x.qtd>0), terceiros:r.efetivo.terceiros.filter(x=>x.nome && x.qtd>0)};
+  if (finalizar && !atividades.length && !r.ocorrencias.trim()){ e.textContent = 'Para finalizar, registre ao menos uma atividade executada ou uma ocorrência.'; return; }
+  if (finalizar && !confirm(`Finalizar o diário de ${fmtData(r.data)}?\n\nDepois de finalizado ele não pode mais ser alterado (somente o administrador pode reabrir).`)) return;
+  e.textContent = '';
+  const id = r.id || uid(), legendas = {};
+  r.fotos.forEach(f=>{ legendas[f.fotoId] = f.legenda||''; });
+  await enfileirar('rdo.salvar', {id, obraId:obraAtualId(), data:r.data, horaIni:r.horaIni, horaFim:r.horaFim, climaManha:r.climaManha, climaTarde:r.climaTarde, condicao:r.condicao,
+    efetivo, atividades, equipamentos:r.equipamentos.filter(x=>x.nome), ocorrencias:r.ocorrencias.trim(), visitas:r.visitas.trim(), materiais:r.materiais.trim(), obs:r.obs.trim(), legendas});
+  for (const fid of r.remover) await enfileirar('rdo.fotoRemover', {rdoId:id, fotoId:fid});
+  for (const f of r.novas) await enfileirar('rdo.foto', {rdoId:id, fotoId:f.fotoId, mime:f.mime, base64:f.base64, legenda:f.legenda||''});
+  if (finalizar) await enfileirar('rdo.finalizar', {id});
+  rdoSujo = false; carregarRdo(r.data); renderRdo(); renderPainel();
+  toast((finalizar ? `Diário de ${fmtData(r.data)} finalizado` : 'Rascunho do diário salvo') + (navigator.onLine ? '' : ' (será enviado quando houver internet)'));
+  sincronizar();
+}
+async function marcarCiente(){
+  const salvo = rdoDe(rdoData); if (!salvo || !exigeApi5()) return;
+  await enfileirar('rdo.ciente', {id:salvo.id, comentario:$('rdo-cienteTxt').value.trim()});
+  $('rdo-cienteTxt').value = ''; renderRdo(); renderPainel(); toast('Ciente registrado'); sincronizar();
+}
+function pedirReabrir(){
+  const salvo = rdoDe(rdoData); if (!salvo) return;
+  $('ra-info').textContent = `Diário nº ${numRdo(salvo)} de ${fmtData(salvo.data)}. Ao reabrir, o "ciente" do proprietário é apagado e o diário volta a ser rascunho.`;
+  $('ra-motivo').value = ''; $('ra-erro').textContent = ''; $('dlgReabrir').showModal();
+}
+async function confirmarReabrir(){
+  const salvo = rdoDe(rdoData), motivo = $('ra-motivo').value.trim();
+  if (motivo.length < 3){ $('ra-erro').textContent = 'Informe o motivo.'; return; }
+  await enfileirar('rdo.reabrir', {id:salvo.id, motivo}); $('dlgReabrir').close();
+  renderRdo(); renderPainel(); toast('Diário reaberto'); sincronizar();
+}
+function renderRdoLista(){
+  const mes = $('rdo-mes').value || rdoData.slice(0,7); $('rdo-mes').value = mes;
+  const L = rdosObra().filter(r=>r.data.startsWith(mes)).reverse();
+  $('rdo-lista').innerHTML = L.length ? L.map(r=>`<tr class="clicavel" data-rdo-abrir="${r.data}"><td>${numRdo(r)}</td><td><b>${fmtData(r.data)}</b> <span class="muted">${esc(DIA_SEM(r.data).slice(0,3))}</span></td>
+    <td>${ICL(r.climaManha)||'—'} ${ICL(r.climaTarde)}</td><td class="n">${totalEfetivo(r)}</td><td class="n">${(r.atividades||[]).length}</td><td class="n">${(r.fotos||[]).length}</td>
+    <td>${tagRdo(r)}${r._pend?' <span class="tag">⏳</span>':''}</td></tr>`).join('')
+    : `<tr><td colspan="7" class="muted">Nenhum diário em ${fmtMes(mes)}.</td></tr>`;
+  rotular($('rdo-lista'));
+  const falta = podeRdo() ? diasSemDiario() : [];
+  $('rdo-semDiario').innerHTML = falta.length ? `<div class="alerta alerta-aviso" style="margin-bottom:12px">Dias com equipe trabalhando e sem diário:
+    <div class="rdo-sem" style="margin-top:8px">${falta.slice(0,12).map(d=>`<button class="btn sm" type="button" data-rdo-abrir="${d}">${fmtData(d).slice(0,5)}</button>`).join('')}</div></div>` : '';
+}
+
+/* ---------- compartilhar (WhatsApp) e imprimir / PDF ---------- */
+function rdoAtualParaTexto(){ lerRdoForm(); const salvo = rdoDe(rdoData); return {...(salvo||{}), ...rdoEd, status:(salvo||{}).status||'rascunho', finalizadoPor:(salvo||{}).finalizadoPor, finalizadoEm:(salvo||{}).finalizadoEm}; }
+function textoRdo(r){
+  const o = obraAtual(), salvo = rdoDe(r.data), n = salvo ? ` nº ${numRdo(salvo)}` : '';
+  const ef = r.efetivo||{}, eq = (ef.equipe||[]).filter(x=>x.funcao&&x.qtd), te = (ef.terceiros||[]).filter(x=>x.nome&&x.qtd);
+  const tot = eq.reduce((s,x)=>s+(+x.qtd),0) + te.reduce((s,x)=>s+(+x.qtd),0);
+  const L = [`*Diário de Obra${n} — ${o.nome}*`, `📅 ${DIA_SEM(r.data)}, ${fmtData(r.data)}${r.horaIni?` · ${r.horaIni}–${r.horaFim||''}`:''}`];
+  if (r.climaManha || r.climaTarde || r.condicao) L.push(`🌤️ Manhã: ${r.climaManha||'—'} · Tarde: ${r.climaTarde||'—'}${r.condicao?` · ${r.condicao}`:''}`);
+  if (tot) L.push(`👷 Efetivo: ${tot}${eq.length?` (${eq.map(x=>`${x.qtd} ${x.funcao}`).join(', ')})`:''}${te.length?` + terceiros: ${te.map(x=>`${x.nome} (${x.qtd})`).join(', ')}`:''}`);
+  const at = (r.atividades||[]).filter(a=>a.descricao);
+  if (at.length){ L.push('', '✅ *Atividades*'); at.forEach(a=>L.push(`• ${a.descricao}${a.etapa?` (${a.etapa})`:''} — ${a.situacao}${a.pct!==''&&a.pct!=null?` ${a.pct}%`:''}`)); }
+  const eqp = (r.equipamentos||[]).filter(x=>x.nome);
+  if (eqp.length) L.push('', `🚜 *Equipamentos:* ${eqp.map(x=>`${x.nome} (${x.qtd}) ${x.situacao!=='Operando'?'— '+x.situacao:''}`.trim()).join('; ')}`);
+  [['⚠️ *Ocorrências*','ocorrencias'],['📦 *Materiais recebidos*','materiais'],['👥 *Visitas*','visitas'],['📝 *Observações*','obs']].forEach(([t,k])=>{ if ((r[k]||'').trim()) L.push('', t, r[k].trim()); });
+  const nf = (r.fotos||[]).length + (r.novas||[]).length; if (nf) L.push('', `📷 ${nf} foto(s) registrada(s) no diário`);
+  L.push('', r.status==='finalizado' ? `Responsável: ${nomeUsuario(r.finalizadoPor)||S.usuario.nome} · finalizado em ${fmtDataHora(r.finalizadoEm)}` : `Registrado por ${S.usuario.nome} (rascunho)`);
+  return L.join('\n');
+}
+async function compartilharRdo(){
+  const txt = textoRdo(rdoAtualParaTexto());
+  if (navigator.share){ try { await navigator.share({title:'Diário de obra', text:txt}); return; } catch(e){ if (e && e.name==='AbortError') return; } }
+  try { await navigator.clipboard.writeText(txt); toast('Texto do diário copiado. Abrindo o WhatsApp…'); } catch(e){ /* sem área de transferência */ }
+  window.open('https://wa.me/?text=' + encodeURIComponent(txt), '_blank', 'noopener');
+}
+async function imprimirRdo(){
+  const r = rdoAtualParaTexto(), o = obraAtual(), salvo = rdoDe(r.data);
+  const fotos = [...(r.fotos||[]).map(f=>({...f})), ...(r.novas||[]).map(f=>({...f, src:f.preview}))];
+  if (fotos.some(f=>!f.src && !fotoSrc(f.fotoId))){ toast('Preparando as fotos…'); await carregarFotosFaltando(); }
+  fotos.forEach(f=>{ f.src = f.src || fotoSrc(f.fotoId); });
+  const ef = r.efetivo||{}, eq = (ef.equipe||[]).filter(x=>x.funcao&&x.qtd), te = (ef.terceiros||[]).filter(x=>x.nome&&x.qtd);
+  const tx = v => esc(v||'—');
+  const linhas = (arr, cols) => arr.length ? arr.map(x=>`<tr>${cols.map(c=>`<td>${esc(c(x))}</td>`).join('')}</tr>`).join('') : `<tr><td colspan="${cols.length}">—</td></tr>`;
+  $('printArea').innerHTML = `<div class="pr">
+    <h1>Relatório Diário de Obra${salvo?` nº ${numRdo(salvo)}`:''}</h1>
+    <p class="pr-sub"><b>${esc(o.nome)}</b>${o.cidade?` — ${esc(o.cidade)}`:''}${o.prop?` · Contratante: ${esc(o.prop)}`:''}${o.eng?` · Responsável técnico: ${esc(o.eng)}`:''}</p>
+    <table><tr><th>Data</th><td>${esc(DIA_SEM(r.data))}, ${fmtData(r.data)}</td><th>Jornada</th><td>${tx(r.horaIni)} às ${tx(r.horaFim)}</td></tr>
+      <tr><th>Tempo (manhã)</th><td>${tx(r.climaManha)}</td><th>Tempo (tarde)</th><td>${tx(r.climaTarde)}</td></tr>
+      <tr><th>Condição de trabalho</th><td>${tx(r.condicao)}</td><th>Situação</th><td>${r.status==='finalizado'?`Finalizado em ${fmtDataHora(r.finalizadoEm)}`:'Rascunho'}</td></tr></table>
+    <h2>Efetivo</h2><table><tr><th>Função / empresa</th><th>Pessoas</th></tr>${linhas([...eq.map(x=>({n:x.funcao,q:x.qtd})), ...te.map(x=>({n:x.nome+' (terceirizado)',q:x.qtd}))],[x=>x.n,x=>x.q])}
+      <tr><th>Total</th><th>${eq.reduce((s,x)=>s+(+x.qtd),0)+te.reduce((s,x)=>s+(+x.qtd),0)}</th></tr></table>
+    <h2>Atividades executadas</h2><table><tr><th>Atividade</th><th>Etapa</th><th>Situação</th><th>% feito</th></tr>${linhas((r.atividades||[]).filter(a=>a.descricao),[a=>a.descricao,a=>a.etapa||'—',a=>a.situacao,a=>a.pct===''||a.pct==null?'—':a.pct+'%'])}</table>
+    <h2>Equipamentos</h2><table><tr><th>Equipamento</th><th>Qtd.</th><th>Situação</th></tr>${linhas((r.equipamentos||[]).filter(x=>x.nome),[x=>x.nome,x=>x.qtd,x=>x.situacao])}</table>
+    <h2>Ocorrências</h2><div class="pr-txt">${esc(r.ocorrencias||'—')}</div>
+    <h2>Materiais recebidos</h2><div class="pr-txt">${esc(r.materiais||'—')}</div>
+    <h2>Visitas e fiscalização</h2><div class="pr-txt">${esc(r.visitas||'—')}</div>
+    <h2>Observações</h2><div class="pr-txt">${esc(r.obs||'—')}</div>
+    ${r.ciente?`<h2>Ciente do proprietário</h2><div class="pr-txt">${esc(r.ciente.nome)} em ${fmtDataHora(r.ciente.em)}${r.ciente.comentario?`: ${esc(r.ciente.comentario)}`:''}</div>`:''}
+    ${fotos.length?`<h2>Fotos</h2><div class="pr-fotos">${fotos.map(f=>f.src?`<figure><img src="${f.src}" alt=""><figcaption>${esc(f.legenda||'')}</figcaption></figure>`:`<figure><figcaption>Foto disponível no Drive${f.legenda?` — ${esc(f.legenda)}`:''}</figcaption></figure>`).join('')}</div>`:''}
+    <div class="pr-ass"><div>Responsável técnico${o.eng?`<br>${esc(o.eng)}`:''}</div><div>Contratante / fiscalização${o.prop?`<br>${esc(o.prop)}`:''}</div></div>
+    <p class="pr-sub" style="margin-top:14pt;font-size:8.5pt">Gerado pelo Controle de Obras em ${new Date().toLocaleString('pt-BR')} por ${esc(S.usuario.nome)}.</p></div>`;
+  await Promise.all([...$('printArea').querySelectorAll('img')].map(i=>i.complete ? 0 : new Promise(ok=>{ i.onload = i.onerror = ok; })));
+  const limpar = () => { $('printArea').innerHTML = ''; window.removeEventListener('afterprint', limpar); };
+  window.addEventListener('afterprint', limpar);
+  try { window.print(); } catch(e){ toast('Este navegador não permite imprimir aqui.'); }
+}
+
+/** Aba "Diário de Obra" do Excel: uma linha por diário. */
+function abaRdo(info, rdos){
+  const W = {border:BORDA, alignment:{wrapText:true, vertical:'top'}};
+  const cW = v => cT(v, W);
+  const cab = ['Nº','Data','Dia','Jornada','Tempo manhã','Tempo tarde','Condição','Efetivo próprio','Terceiros','Total de pessoas','Atividades executadas','Equipamentos',
+    'Ocorrências','Materiais recebidos','Visitas','Observações','Fotos','Situação','Finalizado por','Ciente do proprietário'];
+  const M = [[cT('DIÁRIO DE OBRA (RDO)',XS.title)], [cT(info,XS.info)], [], cab.map(h=>cT(h,XS.head))];
+  const R = rdos.slice().sort((a,b)=>a.data.localeCompare(b.data));
+  R.forEach((r,i)=>{
+    const ef = r.efetivo||{}, eq = ef.equipe||[], te = ef.terceiros||[];
+    M.push([cN(i+1), cD(r.data), cW(DIA_SEM(r.data)), cW(r.horaIni?`${r.horaIni} às ${r.horaFim||''}`:''), cW(r.climaManha), cW(r.climaTarde), cW(r.condicao),
+      cW(eq.map(x=>`${x.qtd} ${x.funcao}`).join('\n')), cW(te.map(x=>`${x.nome} (${x.qtd})`).join('\n')), cN(totalEfetivo(r)),
+      cW((r.atividades||[]).map(a=>`• ${a.descricao}${a.etapa?` (${a.etapa})`:''} — ${a.situacao}${a.pct!==''&&a.pct!=null?` ${a.pct}%`:''}`).join('\n')),
+      cW((r.equipamentos||[]).map(x=>`${x.nome} (${x.qtd}) — ${x.situacao}`).join('\n')),
+      cW(r.ocorrencias), cW(r.materiais), cW(r.visitas), cW(r.obs), cN((r.fotos||[]).length),
+      cW(r.status==='finalizado'?'Finalizado':'Rascunho'), cW(r.status==='finalizado'?`${nomeUsuario(r.finalizadoPor)} — ${fmtDataHora(r.finalizadoEm)}`:''),
+      cW(r.ciente?`${r.ciente.nome} — ${fmtDataHora(r.ciente.em)}${r.ciente.comentario?`: ${r.ciente.comentario}`:''}`:'')]);
+  });
+  const ws = montarAba(M,[5,11,13,13,12,12,14,22,22,9,48,30,36,30,24,30,7,11,24,30],[{s:{r:0,c:0},e:{r:0,c:9}},{s:{r:1,c:0},e:{r:1,c:9}}]);
+  if (R.length) ws['!autofilter'] = {ref:`A4:${colL(cab.length-1)}${M.length}`};
+  return ws;
 }
 
 /* ---------- exclusão de obra (administrador, requer internet) ---------- */
@@ -1506,17 +2046,23 @@ async function confirmarPago(){
   await enfileirar('lanc.pagar', {id:pagandoId, categoria:cat, data, forma:$('pg-forma').value, subcat:cat==='dia'?$('pg-sub').value:''});
   $('dlgPago').close(); renderObra(); toast(`Pagamento registrado em ${CATS[cat].nome}`); sincronizar();
 }
-function abrirTab(t){
-  document.querySelectorAll('#view-obra nav button').forEach(b=>b.classList.toggle('on', b.dataset.tab===t));
+function abrirTab(t, semRolar){
+  if (abaAtual==='rdo' && t!=='rdo') lerRdoForm();
+  abaAtual = t;
+  document.querySelectorAll('#view-obra nav [data-tab]').forEach(b=>{ const on = b.dataset.tab===t; b.classList.toggle('on', on); if (on) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current'); });
+  $('btnMais').classList.toggle('on', ['resumo','lista','hist','obra','lancar'].includes(t));
   document.querySelectorAll('section.tab').forEach(s=>s.classList.toggle('on', s.id==='tab-'+t));
+  if (!semRolar) window.scrollTo(0,0);
   if (t==='resumo') renderResumo();
   if (t==='hist') carregarHistorico();
   if (t==='equipe') renderEquipe();
+  if (t==='painel') renderPainel();
+  if (t==='rdo') renderRdo();
 }
 async function gerarExcel(){
   if (typeof XLSX === 'undefined'){ alert('Componente do Excel não carregou. Recarregue a página.'); return; }
   const o = obraAtual();
-  const wb = construirWorkbook(o, ativos(), PREFS.agrupamento||'semana', perObra(), {func:funcObra(true), pres:presObra()});
+  const wb = construirWorkbook(o, ativos(), PREFS.agrupamento||'semana', perObra(), {func:funcObra(true), pres:presObra(), rdos:rdosObra()});
   const d = hojeIso().split('-').reverse().join('-');
   const nome = `Controle de Gastos - ${o.nome.replace(/[\\/:*?"<>|]/g,'-')} - ${d}.xlsx`;
   try { XLSX.writeFile(wb, nome); } catch(e){ /* download bloqueado pelo navegador */ }
@@ -1546,6 +2092,7 @@ function renderUsuarios(){
     <td><button class="btn sm" data-act="editUser" data-id="${u.id}" type="button">Editar</button>
       <button class="btn sm" data-act="resetSenha" data-id="${u.id}" type="button">Nova senha</button>
       <button class="btn sm" data-act="encerrar" data-id="${u.id}" type="button" title="Desconecta o usuário de todos os aparelhos">Encerrar sessões</button></td></tr>`).join('');
+  rotular($('uLista'));
 }
 function renderObrasCheck(sel){
   $('u-obras').innerHTML = OBRAS_ADM.length ? OBRAS_ADM.map(o=>`<label class="chk"><input type="checkbox" value="${o.id}" ${sel.includes(o.id)?'checked':''}> ${esc(o.nome)}</label>`).join('')
@@ -1620,6 +2167,7 @@ function renderObrasAdmin(){
       <td><span class="tag ${cls}">${rot}</span>${o.excluidaEm?`<br><small class="muted">em ${fmtDataHora(o.excluidaEm)}</small>`:''}</td>
       <td class="n">${o.lancamentos}</td><td class="n">${o.funcionarios}</td><td>${o.ultimo?fmtData(o.ultimo):'—'}</td><td>${o.criadoEm?fmtData(String(o.criadoEm).slice(0,10)):''}</td><td>${acoes}</td></tr>`;
   }).join('') : '<tr><td colspan="7" class="muted">Nenhuma obra nesta situação.</td></tr>';
+  rotular($('obLista'));
 }
 async function statusObra(id, acao){
   const o = OBRAS_TODAS.find(x=>x.id===id); if (!o) return;
@@ -1763,6 +2311,30 @@ function ligarEventos(){
   $('o-excluir').onclick = ()=>{ const o = obraAtual(); abrirExclusao(o.id, o.nome, `${lancObra().filter(l=>!l.cancelado).length} lançamento(s) e ${funcObra(true).length} funcionário(s) cadastrados.`); };
   $('ex-conf').oninput = ()=>{ $('ex-ok').disabled = !excluindo || $('ex-conf').value.trim().toLowerCase() !== excluindo.nome.trim().toLowerCase(); };
   $('ex-ok').onclick = confirmarExclusao; $('ex-voltar').onclick = ()=>{ excluindo = null; $('dlgExcluir').close(); };
+  // navegação (v1.5)
+  $('btnFab').onclick = $('btnFab2').onclick = abrirCadastrar;
+  $('btnMais').onclick = abrirMais;
+  $('btnMenuHome').onclick = abrirMenuHome;
+  $('sh-fechar').onclick = fecharSheet;
+  $('dlgSheet').addEventListener('click', e=>{ if (e.target === $('dlgSheet')) fecharSheet(); });
+  $('btnNovaObra').onclick = ()=>{ $('cardCadastro').scrollIntoView({behavior:'smooth', block:'start'}); setTimeout(()=>$('n-nome').focus({preventScroll:true}), 400); };
+  document.addEventListener('focusin', e=>{ if (innerWidth < 1180 && e.target.matches('input:not([type=checkbox]):not([type=file]):not([type=radio]), textarea, select')) document.body.classList.add('teclado'); });
+  document.addEventListener('focusout', ()=>{ setTimeout(()=>{ const a = document.activeElement; if (!a || !a.matches('input, textarea, select')) document.body.classList.remove('teclado'); }, 120); });
+  // diário de obra
+  $('rdo-data').onchange = e=>abrirRdoData(e.target.value);
+  const moverDia = n => { const d = isoToDate(rdoData||hojeIso()); d.setDate(d.getDate()+n); abrirRdoData(dateToIso(d)); };
+  $('rdo-ant').onclick = ()=>moverDia(-1); $('rdo-prox').onclick = ()=>moverDia(1); $('rdo-hoje').onclick = ()=>abrirRdoData(hojeIso());
+  $('rdo-mes').onchange = renderRdoLista;
+  $('rdo-efChamada').onclick = rdoPelaChamada;
+  $('rdo-copAtiv').onclick = ()=>rdoCopiar('ativ'); $('rdo-copEquip').onclick = ()=>rdoCopiar('equip');
+  $('rdo-fotoIn').onchange = rdoFotosEscolhidas;
+  $('rdo-salvar').onclick = ()=>salvarRdo(false); $('rdo-finalizar').onclick = ()=>salvarRdo(true);
+  $('rdo-compartilhar').onclick = compartilharRdo; $('rdo-imprimir').onclick = imprimirRdo;
+  $('rdo-reabrir').onclick = pedirReabrir; $('ra-ok').onclick = confirmarReabrir; $('ra-voltar').onclick = ()=>$('dlgReabrir').close();
+  $('rdo-ciente').onclick = marcarCiente;
+  $('ft-fechar').onclick = ()=>$('dlgFoto').close();
+  $('rdo-form').addEventListener('input', e=>{ if (!e.target.closest('#rdo-cienteCard')) marcarSujo(); });
+  $('rdo-form').addEventListener('change', e=>{ if (e.target.matches('select')) marcarSujo(); });
   // admin
   $('ob-filtro').onchange = renderObrasAdmin; $('ob-atualizar').onclick = carregarObrasAdmin;
   $('u-salvar').onclick = salvarUsuario; $('u-novo').onclick = novoUsuario;
@@ -1772,6 +2344,15 @@ function ligarEventos(){
     if (e.target.id==='btnLimparRej'){ REJ=[]; await kv.set('rejeitados', REJ); renderHome(); return; }
     const op = e.target.closest('[data-open]'); if (op) return irObra(op.dataset.open);
     const it = e.target.closest('[data-irtab]'); if (it){ abrirTab(it.dataset.irtab); window.scrollTo({top:0,behavior:'smooth'}); return; }
+    const gt = e.target.closest('[data-go]'); if (gt){ irPara(gt.dataset.go); return; }
+    const mn = e.target.closest('[data-menu]'); if (mn){ acaoMenu(mn.dataset.menu); return; }
+    const ra = e.target.closest('[data-rdo-abrir]'); if (ra){ if (abrirRdoData(ra.dataset.rdoAbrir)) rolarPara('rdoCab'); return; }
+    const rad = e.target.closest('[data-rdo-add]'); if (rad){ rdoAdd(rad.dataset.rdoAdd); return; }
+    const rrm = e.target.closest('[data-rdo-rm]'); if (rrm){ rdoRm(rrm.dataset.rdoRm, rrm.dataset.i); return; }
+    const opc = e.target.closest('[data-opc]'); if (opc){ if (!opc.disabled) rdoOpcao(opc.dataset.opc, opc.dataset.v); return; }
+    if (e.target.id==='rdo-matIncluir'){ rdoIncluirMateriais(); return; }
+    const fv = e.target.closest('[data-foto-ver]'); if (fv){ verFoto(fv.dataset.fotoVer); return; }
+    const frm = e.target.closest('[data-foto-rm]'); if (frm){ rdoFotoRm(frm.dataset.fotoRm); return; }
     const pk = e.target.closest('[data-pick]'); if (pk){ $('f-cat').value = pk.dataset.pick; updateFormVisibility(); dicaPreco(); return; }
     const pr = e.target.closest('[data-pres]'); if (pr){ if (!pr.disabled) marcar(pr.dataset.func, +pr.dataset.pres); return; }
     const fs = e.target.closest('[data-folha]'); if (fs){ folhaSel[fs.dataset.folha] = fs.checked; renderFolha(); return; }
@@ -1803,3 +2384,4 @@ async function init(){
   await iniciarSessao();
 }
 document.addEventListener('DOMContentLoaded', init);
+
