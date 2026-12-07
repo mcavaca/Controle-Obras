@@ -1,8 +1,8 @@
 /* Service worker: guarda o aplicativo no aparelho para abrir sem internet.
    Ao publicar uma versão nova, mude VERSAO: o aplicativo mostra "Nova versão disponível". */
 'use strict';
-const VERSAO = 'co-v1.5.0';
-const ARQUIVOS = ['./', 'index.html', 'app.js', 'theme.js', 'xlsx.bundle.js', 'chart.umd.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const VERSAO = 'co-v1.6.0';
+const ARQUIVOS = ['./', 'index.html', 'app.js', 'theme.js', 'xlsx.bundle.js', 'chart.umd.js', 'jspdf.umd.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSAO).then(c => Promise.all(ARQUIVOS.map(u =>
